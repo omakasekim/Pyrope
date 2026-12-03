@@ -44,6 +44,24 @@ pyrope bench 64
 pyrope bench 16 --json
 ```
 
+## Post-Quantum Pre-Shared Keys
+
+WireGuard's handshake gets its secrecy from X25519, which a quantum computer would break, so traffic recorded today could be decrypted later. WireGuard's own answer is the pre-shared key (`PresharedKey`), which is mixed into the key schedule: an attacker without it learns nothing from a recorded handshake, quantum computer or not. Pyrope can agree on that key with ML-KEM-768 (FIPS 203, via Zig's `std.crypto`), so the peers only exchange public values, the same way they already exchange WireGuard public keys:
+
+```bash
+# Peer A: a secret ML-KEM-768 seed, and its public key to send to B
+pyrope pq-genkey > pq.seed
+pyrope pq-pubkey < pq.seed > pq.pub
+
+# Peer B: line 1 is the ciphertext to send back to A, line 2 is the PSK
+pyrope pq-encap < a-pq.pub > encap.txt
+
+# Peer A: the same PSK from B's ciphertext
+pyrope pq-decap "$(cat ciphertext-from-b.txt)" < pq.seed
+```
+
+Both sides put the 44-character PSK in `PresharedKey`, so it works with any WireGuard implementation. The PSK is BLAKE2s-256, keyed with the ML-KEM shared secret, over a label, the public key and the ciphertext. Like WireGuard public keys, the ML-KEM public key and the ciphertext must reach the other side unaltered. A changed ciphertext only produces a different PSK, so the handshake fails. `pyrope genpsk` makes a random PSK instead (as `wg genpsk` does), for when you can share a secret directly. `pyrope selftest` runs its handshake with an ML-KEM-agreed PSK.
+
 ## C-ABI Export Symbols
 
 ```c

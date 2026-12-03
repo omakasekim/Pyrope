@@ -3,6 +3,7 @@
 //! transport data and check that replays and tampering are rejected.
 
 const std = @import("std");
+const pqpsk = @import("pqpsk.zig");
 const noise = @import("noise.zig");
 const session = @import("session.zig");
 
@@ -11,7 +12,7 @@ pub const Step = struct {
     ok: bool,
 };
 
-pub const MAX_STEPS = 12;
+pub const MAX_STEPS = 16;
 
 pub const Report = struct {
     steps: [MAX_STEPS]Step = undefined,
@@ -43,10 +44,28 @@ pub fn run(rnd: std.Random, start_ns: u64) Report {
 
     var ki: [32]u8 = undefined;
     var kr: [32]u8 = undefined;
-    var psk: [32]u8 = undefined;
     rnd.bytes(&ki);
     rnd.bytes(&kr);
-    rnd.bytes(&psk);
+
+    // The PSK is agreed with ML-KEM-768, as `pq-genkey` / `pq-encap` / `pq-decap` do, so that a recorded
+    // handshake stays secret even if X25519 is broken later.
+    var kem_seed: [pqpsk.seed_length]u8 = undefined;
+    var encaps_seed: [pqpsk.encaps_seed_length]u8 = undefined;
+    rnd.bytes(&kem_seed);
+    rnd.bytes(&encaps_seed);
+    var psk: [32]u8 = @splat(0);
+    var pq_ok = false;
+    if (pqpsk.publicKeyBytes(&kem_seed)) |kem_pk| {
+        if (pqpsk.encapsulate(&kem_pk, &encaps_seed)) |sent| {
+            if (pqpsk.decapsulate(&kem_seed, &sent.ciphertext)) |got| {
+                pq_ok = std.mem.eql(u8, &got, &sent.psk);
+                psk = got;
+            } else |_| {}
+        } else |_| {}
+    } else |_| {}
+    std.crypto.secureZero(u8, &kem_seed);
+    std.crypto.secureZero(u8, &encaps_seed);
+    r.add("post-quantum PSK agreed (ML-KEM-768)", pq_ok);
     const ini = noise.LocalIdentity.init(&ki);
     const rsp = noise.LocalIdentity.init(&kr);
     std.crypto.secureZero(u8, &ki);
@@ -148,5 +167,5 @@ test "loopback self-test passes every step" {
         if (!s.ok) std.debug.print("step failed: {s}\n", .{s.name});
     }
     try std.testing.expect(report.passed());
-    try std.testing.expectEqual(@as(usize, 11), report.len);
+    try std.testing.expectEqual(@as(usize, 12), report.len);
 }

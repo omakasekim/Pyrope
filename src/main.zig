@@ -9,6 +9,7 @@ pub const replay = @import("replay.zig");
 pub const noise = @import("noise.zig");
 pub const session = @import("session.zig");
 pub const selftest = @import("selftest.zig");
+pub const pqpsk = @import("pqpsk.zig");
 
 pub const VERSION = "0.2.0";
 
@@ -101,6 +102,86 @@ fn run(init: std.process.Init, out: *Writer) !u8 {
         return 0;
     }
 
+    if (eql(cmd, "genpsk")) {
+        var psk: [32]u8 = undefined;
+        try io.randomSecure(&psk);
+        defer std.crypto.secureZero(u8, &psk);
+        try writeBase64Key(out, &psk);
+        return 0;
+    }
+
+    if (eql(cmd, "pq-genkey")) {
+        var seed: [pqpsk.seed_length]u8 = undefined;
+        try io.randomSecure(&seed);
+        defer std.crypto.secureZero(u8, &seed);
+        try writeBase64(out, &seed);
+        return 0;
+    }
+
+    if (eql(cmd, "pq-pubkey")) {
+        var in_buf: [512]u8 = undefined;
+        var stdin_file = std.Io.File.stdin().readerStreaming(io, &in_buf);
+        const line = (stdin_file.interface.takeDelimiter('\n') catch null) orelse "";
+        var seed = pqpsk.decodeBase64(pqpsk.seed_length, line) catch {
+            std.debug.print("pyrope: pq-pubkey expects a base64 ML-KEM-768 seed (from pq-genkey) on stdin\n", .{});
+            return 1;
+        };
+        defer std.crypto.secureZero(u8, &seed);
+        const pk = pqpsk.publicKeyBytes(&seed) catch {
+            std.debug.print("pyrope: invalid ML-KEM-768 seed\n", .{});
+            return 1;
+        };
+        try writeBase64(out, &pk);
+        return 0;
+    }
+
+    if (eql(cmd, "pq-encap")) {
+        var in_buf: [4096]u8 = undefined;
+        var stdin_file = std.Io.File.stdin().readerStreaming(io, &in_buf);
+        const line = (stdin_file.interface.takeDelimiter('\n') catch null) orelse "";
+        const pk = pqpsk.decodeBase64(pqpsk.public_key_length, line) catch {
+            std.debug.print("pyrope: pq-encap expects the peer's base64 ML-KEM-768 public key (from pq-pubkey) on stdin\n", .{});
+            return 1;
+        };
+        var rnd: [pqpsk.encaps_seed_length]u8 = undefined;
+        try io.randomSecure(&rnd);
+        defer std.crypto.secureZero(u8, &rnd);
+        var e = pqpsk.encapsulate(&pk, &rnd) catch {
+            std.debug.print("pyrope: invalid ML-KEM-768 public key\n", .{});
+            return 1;
+        };
+        defer std.crypto.secureZero(u8, &e.psk);
+        try writeBase64(out, &e.ciphertext);
+        try writeBase64Key(out, &e.psk);
+        return 0;
+    }
+
+    if (eql(cmd, "pq-decap")) {
+        const ct_text = args.next() orelse {
+            std.debug.print("pyrope: pq-decap expects the ciphertext (from the peer's pq-encap) as its argument\n", .{});
+            return 2;
+        };
+        const ct = pqpsk.decodeBase64(pqpsk.ciphertext_length, ct_text) catch {
+            std.debug.print("pyrope: the ciphertext is not {d} bytes of base64\n", .{pqpsk.ciphertext_length});
+            return 1;
+        };
+        var in_buf: [512]u8 = undefined;
+        var stdin_file = std.Io.File.stdin().readerStreaming(io, &in_buf);
+        const line = (stdin_file.interface.takeDelimiter('\n') catch null) orelse "";
+        var seed = pqpsk.decodeBase64(pqpsk.seed_length, line) catch {
+            std.debug.print("pyrope: pq-decap expects your base64 ML-KEM-768 seed (from pq-genkey) on stdin\n", .{});
+            return 1;
+        };
+        defer std.crypto.secureZero(u8, &seed);
+        var psk = pqpsk.decapsulate(&seed, &ct) catch {
+            std.debug.print("pyrope: invalid ML-KEM-768 seed or ciphertext\n", .{});
+            return 1;
+        };
+        defer std.crypto.secureZero(u8, &psk);
+        try writeBase64Key(out, &psk);
+        return 0;
+    }
+
     if (eql(cmd, "selftest")) {
         var json = false;
         while (args.next()) |a| {
@@ -137,6 +218,15 @@ fn printUsage(out: *Writer) !void {
         \\  genkey                     Print a new base64 X25519 private key
         \\  pubkey                     Read a base64 private key on stdin, print its public key
         \\  keygen                     Print a new keypair in hex
+        \\  genpsk                     Print a new random base64 pre-shared key (as wg genpsk)
+        \\
+        \\Post-quantum pre-shared key (ML-KEM-768), for the PresharedKey of both peers:
+        \\  pq-genkey                  Print a new base64 ML-KEM-768 seed (secret; keep it like a private key)
+        \\  pq-pubkey                  Read a seed on stdin, print its ML-KEM-768 public key (send it to the peer)
+        \\  pq-encap                   Read the peer's public key on stdin; print a ciphertext (send it back)
+        \\                             on the first line and the PSK on the second
+        \\  pq-decap CIPHERTEXT        Read your seed on stdin, print the PSK
+        \\
         \\  selftest [--json]          Run a loopback handshake, cookie and transport self-test
         \\  bench [megabytes] [--json] Benchmark AEAD throughput and handshake rate
         \\  --version, -v              Print version
@@ -152,6 +242,13 @@ fn randomPrivateKey(io: std.Io) ![32]u8 {
     curve.Curve25519.clampScalar(&raw, &priv);
     std.crypto.secureZero(u8, &raw);
     return priv;
+}
+
+fn writeBase64(out: *Writer, data: []const u8) !void {
+    var buf: [2048]u8 = undefined;
+    const enc = std.base64.standard.Encoder.encode(buf[0..std.base64.standard.Encoder.calcSize(data.len)], data);
+    try out.print("{s}\n", .{enc});
+    std.crypto.secureZero(u8, &buf);
 }
 
 fn writeBase64Key(out: *Writer, key: *const [32]u8) !void {
@@ -427,4 +524,5 @@ test {
     _ = @import("noise.zig");
     _ = @import("session.zig");
     _ = @import("selftest.zig");
+    _ = @import("pqpsk.zig");
 }

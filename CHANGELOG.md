@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- Post-quantum pre-shared keys: `pq-genkey`, `pq-pubkey`, `pq-encap` and `pq-decap` agree on a WireGuard `PresharedKey` with ML-KEM-768 (FIPS 203), so recorded handshakes stay secret even if X25519 is broken later. `genpsk` prints a random PSK as `wg genpsk` does. Module `src/pqpsk.zig`, with tests.
+- `selftest` agrees its PSK with ML-KEM-768 and reports it as a step.
+
 ## [0.2.0] - 2026-11-21
 
 ### Security
