@@ -11,7 +11,7 @@ pub const session = @import("session.zig");
 pub const selftest = @import("selftest.zig");
 pub const pqpsk = @import("pqpsk.zig");
 
-pub const VERSION = "0.2.0";
+pub const VERSION = "0.3.0";
 
 const Writer = std.Io.Writer;
 

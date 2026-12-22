@@ -2,11 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-22
+
+### Performance
+- ChaCha20 computes eight blocks at once (`ChaCha20.blocksWide`, one block per lane of a `@Vector(8, u32)`); tails of three to seven blocks also take the wide path, and only the blocks used advance the counter. Same rounds, no secret-dependent branch or memory index, byte-identical output. Keystream 0.6 GB/s to 2.0 GB/s; `pyrope bench` seal and open about 550 MB/s to about 850 MB/s (Apple silicon, ReleaseFast, 64 KB messages).
+
+### Security
+- `xorStream` now wipes its keystream buffers after use.
 
 ### Added
 - Post-quantum pre-shared keys: `pq-genkey`, `pq-pubkey`, `pq-encap` and `pq-decap` agree on a WireGuard `PresharedKey` with ML-KEM-768 (FIPS 203), so recorded handshakes stay secret even if X25519 is broken later. `genpsk` prints a random PSK as `wg genpsk` does. Module `src/pqpsk.zig`, with tests.
 - `selftest` agrees its PSK with ML-KEM-768 and reports it as a step.
+- Test comparing the wide and single-block ChaCha20 paths at every length from 0 to 1700 bytes, across split calls, in place and at the 32-bit counter wrap. Tests grow from 49 to 50.
 
 ## [0.2.0] - 2026-11-21
 

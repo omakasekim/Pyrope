@@ -3,6 +3,8 @@ const std = @import("std");
 pub const CHACHA20_KEY_SIZE: usize = 32;
 pub const CHACHA20_NONCE_SIZE: usize = 12;
 pub const CHACHA20_BLOCK_SIZE: usize = 64;
+/// Blocks computed in parallel by `blocksWide`.
+pub const LANES = 8;
 
 const CONSTANTS = [4]u32{
     0x61707865, // "expa"
@@ -77,11 +79,76 @@ pub const ChaCha20 = struct {
         }
     }
 
+    /// `LANES` consecutive blocks (counters c, c+1, ..., wrapping like the
+    /// single-block path) computed in parallel, one block per vector lane.
+    /// Same 20 rounds; no secret-dependent branch or memory index.
+    pub fn blocksWide(self: *const ChaCha20, out: *[LANES * CHACHA20_BLOCK_SIZE]u8) void {
+        const V = @Vector(LANES, u32);
+        var x: [16]V = undefined;
+        inline for (0..16) |i| x[i] = @splat(self.state[i]);
+        x[12] +%= std.simd.iota(u32, LANES);
+        const in0 = x;
+
+        inline for (0..10) |_| {
+            inline for ([_][4]u8{
+                .{ 0, 4, 8, 12 },  .{ 1, 5, 9, 13 },  .{ 2, 6, 10, 14 }, .{ 3, 7, 11, 15 },
+                .{ 0, 5, 10, 15 }, .{ 1, 6, 11, 12 }, .{ 2, 7, 8, 13 },  .{ 3, 4, 9, 14 },
+            }) |q| {
+                const a = q[0];
+                const b = q[1];
+                const c = q[2];
+                const d = q[3];
+                x[a] +%= x[b];
+                x[d] = rotlV(x[d] ^ x[a], 16);
+                x[c] +%= x[d];
+                x[b] = rotlV(x[b] ^ x[c], 12);
+                x[a] +%= x[b];
+                x[d] = rotlV(x[d] ^ x[a], 8);
+                x[c] +%= x[d];
+                x[b] = rotlV(x[b] ^ x[c], 7);
+            }
+        }
+
+        inline for (0..16) |i| {
+            const v = x[i] +% in0[i];
+            inline for (0..LANES) |lane| {
+                std.mem.writeInt(u32, out[lane * CHACHA20_BLOCK_SIZE + i * 4 ..][0..4], v[lane], .little);
+            }
+        }
+        std.crypto.secureZero(V, &x);
+    }
+
     pub fn xorStream(self: *ChaCha20, in: []const u8, out: []u8) void {
         std.debug.assert(in.len <= out.len);
 
         var key_block: [CHACHA20_BLOCK_SIZE]u8 = undefined;
+        defer std.crypto.secureZero(u8, &key_block);
         var offset: usize = 0;
+
+        const wide = LANES * CHACHA20_BLOCK_SIZE;
+        // A tail of more than two blocks is still cheaper through the wide path;
+        // only the blocks actually used advance the counter, as on the
+        // single-block path.
+        if (in.len > 2 * CHACHA20_BLOCK_SIZE) {
+            var ks: [wide]u8 = undefined;
+            defer std.crypto.secureZero(u8, &ks);
+            while (in.len - offset >= wide) {
+                self.blocksWide(&ks);
+                self.state[12] +%= LANES;
+                const B = @Vector(wide, u8);
+                const src: B = in[offset..][0..wide].*;
+                const k: B = ks;
+                out[offset..][0..wide].* = src ^ k;
+                offset += wide;
+            }
+            const rest = in.len - offset;
+            if (rest > 2 * CHACHA20_BLOCK_SIZE) {
+                self.blocksWide(&ks);
+                self.state[12] +%= @intCast(std.math.divCeil(usize, rest, CHACHA20_BLOCK_SIZE) catch unreachable);
+                for (out[offset..in.len], in[offset..], ks[0..rest]) |*o, i, k| o.* = i ^ k;
+                offset = in.len;
+            }
+        }
 
         while (offset < in.len) {
             self.block(&key_block);
@@ -95,6 +162,10 @@ pub const ChaCha20 = struct {
         }
     }
 };
+
+inline fn rotlV(v: @Vector(LANES, u32), comptime n: u5) @Vector(LANES, u32) {
+    return (v << @splat(n)) | (v >> @splat(32 - @as(u6, n)));
+}
 
 /// HChaCha20 (draft-irtf-cfrg-xchacha Section 2.2): derives a 256-bit subkey
 /// from a key and a 128-bit nonce. Same 20 rounds as ChaCha20, without the
@@ -207,5 +278,54 @@ test "ChaCha20 differential test against std.crypto" {
         ctx.xorStream(in[0..len], ours[0..len]);
         std.crypto.stream.chacha.ChaCha20IETF.xor(theirs[0..len], in[0..len], counter, key, nonce);
         try std.testing.expectEqualSlices(u8, theirs[0..len], ours[0..len]);
+    }
+}
+
+/// Reference keystream XOR through the single-block function only.
+fn xorStreamOneBlock(self: *ChaCha20, in: []const u8, out: []u8) void {
+    var kb: [CHACHA20_BLOCK_SIZE]u8 = undefined;
+    var offset: usize = 0;
+    while (offset < in.len) {
+        self.block(&kb);
+        self.state[12] +%= 1;
+        const n = @min(in.len - offset, CHACHA20_BLOCK_SIZE);
+        for (0..n) |i| out[offset + i] = in[offset + i] ^ kb[i];
+        offset += n;
+    }
+}
+
+test "wide ChaCha20 path matches the single-block path at every length, split and in place" {
+    var prng = std.Random.DefaultPrng.init(0x81de);
+    const rnd = prng.random();
+    var in: [1700]u8 = undefined;
+    var ours: [1700]u8 = undefined;
+    var ref: [1700]u8 = undefined;
+    var key: [32]u8 = undefined;
+    var nonce: [12]u8 = undefined;
+    for (0..in.len + 1) |len| {
+        rnd.bytes(&key);
+        rnd.bytes(&nonce);
+        rnd.bytes(in[0..len]);
+        // Counters just below the 32-bit wrap check that lanes and the counter
+        // advance wrap exactly like the single-block path.
+        const counter: u32 = if (len % 3 == 0) 0xFFFF_FFFF - @as(u32, @intCast(len % 11)) else rnd.int(u32);
+        var a = ChaCha20.init(&key, &nonce, counter);
+        var b = ChaCha20.init(&key, &nonce, counter);
+        // Split into two calls at a random point so a partially used tail block
+        // must advance the counter the same way.
+        const cut = rnd.uintLessThan(usize, len + 1);
+        a.xorStream(in[0..cut], ours[0..cut]);
+        a.xorStream(in[cut..len], ours[cut..len]);
+        xorStreamOneBlock(&b, in[0..cut], ref[0..cut]);
+        xorStreamOneBlock(&b, in[cut..len], ref[cut..len]);
+        try std.testing.expectEqualSlices(u8, ref[0..len], ours[0..len]);
+        try std.testing.expectEqual(b.state[12], a.state[12]);
+        // In place.
+        var c = ChaCha20.init(&key, &nonce, counter);
+        @memcpy(ours[0..len], in[0..len]);
+        c.xorStream(ours[0..len], ours[0..len]);
+        var d = ChaCha20.init(&key, &nonce, counter);
+        xorStreamOneBlock(&d, in[0..len], ref[0..len]);
+        try std.testing.expectEqualSlices(u8, ref[0..len], ours[0..len]);
     }
 }

@@ -36,6 +36,11 @@ zig build test
 zig build -Doptimize=ReleaseFast
 ```
 
+## 0.3.0 변경 사항
+
+- ML-KEM-768 사전 공유 키: `pq-genkey`, `pq-pubkey`, `pq-encap`, `pq-decap`으로 WireGuard `PresharedKey`를 합의합니다. `genpsk`는 무작위 PSK를 출력합니다.
+- ChaCha20이 `@Vector(8, u32)`의 레인마다 한 블록씩 여덟 블록을 동시에 계산합니다(같은 라운드, 비밀 값에 따른 분기나 메모리 인덱스 없음). 키스트림 처리량은 약 0.6 GB/s에서 약 2.0 GB/s로, ChaCha20-Poly1305 암호화와 복호화는 약 550 MB/s에서 약 850 MB/s로 올랐습니다. 출력은 바이트 단위로 같습니다.
+
 ## 0.2.0 변경 사항
 
 - 상수 시간 강화: Poly1305는 44비트 림(limb) 연산으로, X25519는 2^51 기수 필드 연산으로 다시 구현했습니다. 이전 버전은 `u256`/`u512` 나머지 연산을 사용했는데, 이 연산은 가변 시간 나눗셈으로 컴파일됩니다. X25519는 이제 u 좌표의 최상위 비트(bit 255)를 RFC 7748 규정대로 무시합니다.

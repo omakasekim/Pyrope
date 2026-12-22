@@ -77,6 +77,11 @@ int32_t pyrope_xaead_decrypt(const uint8_t* key, const uint8_t* nonce24, const u
 
 The decrypt functions return 0 on success and -1 when authentication fails, in which case no plaintext is written.
 
+## 0.3.0: Post-Quantum PSKs and Faster ChaCha20
+
+- ML-KEM-768 pre-shared keys (`pq-genkey`, `pq-pubkey`, `pq-encap`, `pq-decap`) and `genpsk`, described above.
+- ChaCha20 computes eight blocks at once, one per lane of a `@Vector(8, u32)`, with the same rounds and no secret-dependent branch or memory index. Keystream throughput rose from about 0.6 GB/s to about 2.0 GB/s, and ChaCha20-Poly1305 seal and open from about 550 MB/s to about 850 MB/s (Apple silicon, ReleaseFast, 64 KB messages). Output is byte-identical; a test compares the wide path with the single-block path at every length up to 1700 bytes, across split calls, in place and at the 32-bit counter wrap.
+
 ## 0.2.0: Handshake, Sessions and Hardened Field Arithmetic
 
 ### Constant-time Poly1305 and X25519
@@ -113,7 +118,7 @@ Note that `keygen` printed a fixed private key in 0.1.0. It now uses the operati
 ## Building and Testing
 
 ```bash
-# Run test suite (46 tests)
+# Run test suite (50 tests)
 zig build test
 
 # Regenerate and compare the handshake known-answer transcript
