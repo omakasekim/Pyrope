@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.3.1] - 2026-12-24
 
 ### Fixed
 - `genkey`, `genpsk` and the other commands exited with status 0 when their output could not be written (full disk, closed pipe), leaving an empty key file unnoticed. They now report it and exit with status 1.
