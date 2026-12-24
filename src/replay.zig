@@ -30,23 +30,23 @@ pub const ReplayFilter = struct {
     /// behind the window and counters >= `limit`.
     pub fn validate(self: *ReplayFilter, counter: u64, limit: u64) bool {
         if (counter >= limit) return false;
-        var index_block = counter >> BLOCK_BITS_LOG;
+        const index_block = counter >> BLOCK_BITS_LOG;
         if (counter > self.last) {
             // Slide forward, clearing the words that are being reused.
             const current = self.last >> BLOCK_BITS_LOG;
             const diff = @min(index_block - current, RING_BLOCKS);
             var i: u64 = current + 1;
             while (i <= current + diff) : (i += 1) {
-                self.ring[i & BLOCK_MASK] = 0;
+                self.ring[@intCast(i & BLOCK_MASK)] = 0;
             }
             self.last = counter;
         } else if (self.last - counter > WINDOW_SIZE) {
             return false;
         }
-        index_block &= BLOCK_MASK;
+        const word = &self.ring[@intCast(index_block & BLOCK_MASK)];
         const bit = @as(u64, 1) << @as(u6, @intCast(counter & BIT_MASK));
-        const old = self.ring[index_block];
-        self.ring[index_block] = old | bit;
+        const old = word.*;
+        word.* = old | bit;
         return old & bit == 0;
     }
 };

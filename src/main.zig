@@ -20,18 +20,48 @@ pub fn main(init: std.process.Init) !void {
     var out_buf: [4096]u8 = undefined;
     var stdout_file = std.Io.File.stdout().writerStreaming(io, &out_buf);
     const out = &stdout_file.interface;
-    const code = run(init, out) catch |err| blk: {
-        std.debug.print("pyrope: {s}\n", .{@errorName(err)});
+    var err_buf: [1024]u8 = undefined;
+    var stderr_file = std.Io.File.stderr().writerStreaming(io, &err_buf);
+    const err = &stderr_file.interface;
+    var in_buf: [4096]u8 = undefined;
+    var stdin_file = std.Io.File.stdin().readerStreaming(io, &in_buf);
+
+    var arg_it = try init.minimal.args.iterateAllocator(init.gpa);
+    defer arg_it.deinit();
+    var args_list = std.ArrayList([]const u8).empty;
+    defer args_list.deinit(init.gpa);
+    _ = arg_it.next(); // skip prog name
+    while (arg_it.next()) |a| try args_list.append(init.gpa, a);
+
+    const code = run(io, args_list.items, &stdin_file.interface, out, err) catch |e| blk: {
+        err.print("pyrope: {s}\n", .{if (e == error.WriteFailed) "cannot write the output" else @errorName(e)}) catch {};
+        if (e == error.WriteFailed) out.end = 0;
         break :blk 1;
     };
-    out.flush() catch {};
+    out.flush() catch {
+        err.writeAll("pyrope: cannot write the output\n") catch {};
+        err.flush() catch {};
+        std.process.exit(1);
+    };
+    err.flush() catch {};
+    // Keys passed through both buffers.
+    std.crypto.secureZero(u8, &out_buf);
+    std.crypto.secureZero(u8, &in_buf);
     if (code != 0) std.process.exit(code);
 }
 
-fn run(init: std.process.Init, out: *Writer) !u8 {
-    const io = init.io;
-    var args = init.minimal.args.iterate();
-    _ = args.next(); // skip prog name
+const Args = struct {
+    items: []const []const u8,
+
+    fn next(self: *Args) ?[]const u8 {
+        if (self.items.len == 0) return null;
+        defer self.items = self.items[1..];
+        return self.items[0];
+    }
+};
+
+fn run(io: std.Io, arg_items: []const []const u8, in: *std.Io.Reader, out: *Writer, err: *Writer) !u8 {
+    var args = Args{ .items = arg_items };
 
     const cmd = args.next() orelse {
         try printUsage(out);
@@ -48,6 +78,14 @@ fn run(init: std.process.Init, out: *Writer) !u8 {
         return 0;
     }
 
+    for ([_][]const u8{ "keygen", "genkey", "pubkey", "genpsk", "pq-genkey", "pq-pubkey", "pq-encap", "pq-decap" }) |name| {
+        const allowed: usize = if (eql(name, "pq-decap")) 1 else 0;
+        if (eql(cmd, name) and args.items.len > allowed) {
+            try err.print("pyrope: {s}: unexpected argument '{s}'\n", .{ cmd, args.items[allowed] });
+            return 2;
+        }
+    }
+
     if (eql(cmd, "bench")) {
         var megabytes: usize = 10;
         var json = false;
@@ -56,11 +94,11 @@ fn run(init: std.process.Init, out: *Writer) !u8 {
                 json = true;
             } else {
                 megabytes = std.fmt.parseInt(usize, a, 10) catch {
-                    std.debug.print("pyrope: bench expects a size in megabytes, got '{s}'\n", .{a});
+                    try err.print("pyrope: bench expects a size in megabytes, got '{s}'\n", .{a});
                     return 2;
                 };
                 if (megabytes == 0 or megabytes > 1 << 20) {
-                    std.debug.print("pyrope: bench size must be between 1 and 1048576 MB\n", .{});
+                    try err.print("pyrope: bench size must be between 1 and 1048576 MB\n", .{});
                     return 2;
                 }
             }
@@ -88,11 +126,9 @@ fn run(init: std.process.Init, out: *Writer) !u8 {
     }
 
     if (eql(cmd, "pubkey")) {
-        var in_buf: [512]u8 = undefined;
-        var stdin_file = std.Io.File.stdin().readerStreaming(io, &in_buf);
-        const line = (stdin_file.interface.takeDelimiter('\n') catch null) orelse "";
+        const line = (in.takeDelimiter('\n') catch null) orelse "";
         var priv = decodeBase64Key(line) catch {
-            std.debug.print("pyrope: pubkey expects a base64 X25519 private key (44 characters) on stdin\n", .{});
+            try err.print("pyrope: pubkey expects a base64 X25519 private key (44 characters) on stdin\n", .{});
             return 1;
         };
         defer std.crypto.secureZero(u8, &priv);
@@ -119,16 +155,14 @@ fn run(init: std.process.Init, out: *Writer) !u8 {
     }
 
     if (eql(cmd, "pq-pubkey")) {
-        var in_buf: [512]u8 = undefined;
-        var stdin_file = std.Io.File.stdin().readerStreaming(io, &in_buf);
-        const line = (stdin_file.interface.takeDelimiter('\n') catch null) orelse "";
+        const line = (in.takeDelimiter('\n') catch null) orelse "";
         var seed = pqpsk.decodeBase64(pqpsk.seed_length, line) catch {
-            std.debug.print("pyrope: pq-pubkey expects a base64 ML-KEM-768 seed (from pq-genkey) on stdin\n", .{});
+            try err.print("pyrope: pq-pubkey expects a base64 ML-KEM-768 seed (from pq-genkey) on stdin\n", .{});
             return 1;
         };
         defer std.crypto.secureZero(u8, &seed);
         const pk = pqpsk.publicKeyBytes(&seed) catch {
-            std.debug.print("pyrope: invalid ML-KEM-768 seed\n", .{});
+            try err.print("pyrope: invalid ML-KEM-768 seed\n", .{});
             return 1;
         };
         try writeBase64(out, &pk);
@@ -136,18 +170,16 @@ fn run(init: std.process.Init, out: *Writer) !u8 {
     }
 
     if (eql(cmd, "pq-encap")) {
-        var in_buf: [4096]u8 = undefined;
-        var stdin_file = std.Io.File.stdin().readerStreaming(io, &in_buf);
-        const line = (stdin_file.interface.takeDelimiter('\n') catch null) orelse "";
+        const line = (in.takeDelimiter('\n') catch null) orelse "";
         const pk = pqpsk.decodeBase64(pqpsk.public_key_length, line) catch {
-            std.debug.print("pyrope: pq-encap expects the peer's base64 ML-KEM-768 public key (from pq-pubkey) on stdin\n", .{});
+            try err.print("pyrope: pq-encap expects the peer's base64 ML-KEM-768 public key (from pq-pubkey) on stdin\n", .{});
             return 1;
         };
         var rnd: [pqpsk.encaps_seed_length]u8 = undefined;
         try io.randomSecure(&rnd);
         defer std.crypto.secureZero(u8, &rnd);
         var e = pqpsk.encapsulate(&pk, &rnd) catch {
-            std.debug.print("pyrope: invalid ML-KEM-768 public key\n", .{});
+            try err.print("pyrope: invalid ML-KEM-768 public key\n", .{});
             return 1;
         };
         defer std.crypto.secureZero(u8, &e.psk);
@@ -158,23 +190,21 @@ fn run(init: std.process.Init, out: *Writer) !u8 {
 
     if (eql(cmd, "pq-decap")) {
         const ct_text = args.next() orelse {
-            std.debug.print("pyrope: pq-decap expects the ciphertext (from the peer's pq-encap) as its argument\n", .{});
+            try err.print("pyrope: pq-decap expects the ciphertext (from the peer's pq-encap) as its argument\n", .{});
             return 2;
         };
         const ct = pqpsk.decodeBase64(pqpsk.ciphertext_length, ct_text) catch {
-            std.debug.print("pyrope: the ciphertext is not {d} bytes of base64\n", .{pqpsk.ciphertext_length});
+            try err.print("pyrope: the ciphertext is not {d} bytes of base64\n", .{pqpsk.ciphertext_length});
             return 1;
         };
-        var in_buf: [512]u8 = undefined;
-        var stdin_file = std.Io.File.stdin().readerStreaming(io, &in_buf);
-        const line = (stdin_file.interface.takeDelimiter('\n') catch null) orelse "";
+        const line = (in.takeDelimiter('\n') catch null) orelse "";
         var seed = pqpsk.decodeBase64(pqpsk.seed_length, line) catch {
-            std.debug.print("pyrope: pq-decap expects your base64 ML-KEM-768 seed (from pq-genkey) on stdin\n", .{});
+            try err.print("pyrope: pq-decap expects your base64 ML-KEM-768 seed (from pq-genkey) on stdin\n", .{});
             return 1;
         };
         defer std.crypto.secureZero(u8, &seed);
         var psk = pqpsk.decapsulate(&seed, &ct) catch {
-            std.debug.print("pyrope: invalid ML-KEM-768 seed or ciphertext\n", .{});
+            try err.print("pyrope: invalid ML-KEM-768 seed or ciphertext\n", .{});
             return 1;
         };
         defer std.crypto.secureZero(u8, &psk);
@@ -186,7 +216,7 @@ fn run(init: std.process.Init, out: *Writer) !u8 {
         var json = false;
         while (args.next()) |a| {
             if (eql(a, "--json")) json = true else {
-                std.debug.print("pyrope: unknown selftest option '{s}'\n", .{a});
+                try err.print("pyrope: unknown selftest option '{s}'\n", .{a});
                 return 2;
             }
         }
@@ -200,8 +230,8 @@ fn run(init: std.process.Init, out: *Writer) !u8 {
         return if (report.passed()) 0 else 1;
     }
 
-    std.debug.print("pyrope: unknown command '{s}'\n", .{cmd});
-    try printUsage(out);
+    try err.print("pyrope: unknown command '{s}'\n", .{cmd});
+    try printUsage(err);
     return 2;
 }
 
@@ -344,7 +374,7 @@ fn runBenchmark(io: std.Io, out: *Writer, megabytes: usize, json: bool) !void {
     var keys = noise.SessionKeys{ .send_key = key, .recv_key = key, .local_index = 1, .remote_index = 1, .is_initiator = true };
     var s = session.Session.init(keys, 0);
     var pkt: [session.paddedLength(1420, 0) + wireguard.TRANSPORT_OVERHEAD]u8 = undefined;
-    const pkts = @max(total / 1420, 1);
+    const pkts: usize = @intCast(@max(total / 1420, 1));
     t0 = nowNs(io);
     for (0..pkts) |_| {
         _ = try s.encrypt(chunk[0..1420], &pkt, 0);
@@ -397,7 +427,15 @@ fn runBenchmark(io: std.Io, out: *Writer, megabytes: usize, json: bool) !void {
     try out.print("Full handshakes: {d} in {d:.3} s ({d:.1}/s)\n", .{ handshakes, @as(f64, @floatFromInt(hs_ns)) / 1e9, hs_per_sec });
 }
 
-// C-ABI Export Symbols
+// C-ABI Export Symbols. Data pointers may be NULL when their length is 0.
+fn slice(ptr: ?[*]const u8, len: usize) []const u8 {
+    return if (len == 0) &.{} else ptr.?[0..len];
+}
+
+fn sliceMut(ptr: ?[*]u8, len: usize) []u8 {
+    return if (len == 0) &.{} else ptr.?[0..len];
+}
+
 pub export fn pyrope_x25519(scalar: [*]const u8, point: [*]const u8, out: [*]u8) void {
     const s: *const [32]u8 = @ptrCast(scalar);
     const p: *const [32]u8 = @ptrCast(point);
@@ -408,33 +446,33 @@ pub export fn pyrope_x25519(scalar: [*]const u8, point: [*]const u8, out: [*]u8)
 pub export fn pyrope_aead_encrypt(
     key: [*]const u8,
     nonce: [*]const u8,
-    aad_ptr: [*]const u8,
+    aad_ptr: ?[*]const u8,
     aad_len: usize,
-    pt_ptr: [*]const u8,
+    pt_ptr: ?[*]const u8,
     pt_len: usize,
-    out_ct: [*]u8,
+    out_ct: ?[*]u8,
     out_tag: [*]u8,
 ) void {
     const k: *const [32]u8 = @ptrCast(key);
     const n: *const [12]u8 = @ptrCast(nonce);
     const t: *[16]u8 = @ptrCast(out_tag);
-    aead.ChaCha20Poly1305.encrypt(k, n, aad_ptr[0..aad_len], pt_ptr[0..pt_len], out_ct[0..pt_len], t);
+    aead.ChaCha20Poly1305.encrypt(k, n, slice(aad_ptr, aad_len), slice(pt_ptr, pt_len), sliceMut(out_ct, pt_len), t);
 }
 
 pub export fn pyrope_aead_decrypt(
     key: [*]const u8,
     nonce: [*]const u8,
-    aad_ptr: [*]const u8,
+    aad_ptr: ?[*]const u8,
     aad_len: usize,
-    ct_ptr: [*]const u8,
+    ct_ptr: ?[*]const u8,
     ct_len: usize,
     tag: [*]const u8,
-    out_pt: [*]u8,
+    out_pt: ?[*]u8,
 ) i32 {
     const k: *const [32]u8 = @ptrCast(key);
     const n: *const [12]u8 = @ptrCast(nonce);
     const t: *const [16]u8 = @ptrCast(tag);
-    aead.ChaCha20Poly1305.decrypt(k, n, aad_ptr[0..aad_len], ct_ptr[0..ct_len], t, out_pt[0..ct_len]) catch {
+    aead.ChaCha20Poly1305.decrypt(k, n, slice(aad_ptr, aad_len), slice(ct_ptr, ct_len), t, sliceMut(out_pt, ct_len)) catch {
         return -1; // Auth failure
     };
     return 0; // Success
@@ -444,34 +482,34 @@ pub export fn pyrope_aead_decrypt(
 pub export fn pyrope_xaead_encrypt(
     key: [*]const u8,
     nonce: [*]const u8,
-    aad_ptr: [*]const u8,
+    aad_ptr: ?[*]const u8,
     aad_len: usize,
-    pt_ptr: [*]const u8,
+    pt_ptr: ?[*]const u8,
     pt_len: usize,
-    out_ct: [*]u8,
+    out_ct: ?[*]u8,
     out_tag: [*]u8,
 ) void {
     const k: *const [32]u8 = @ptrCast(key);
     const n: *const [24]u8 = @ptrCast(nonce);
     const t: *[16]u8 = @ptrCast(out_tag);
-    aead.XChaCha20Poly1305.encrypt(k, n, aad_ptr[0..aad_len], pt_ptr[0..pt_len], out_ct[0..pt_len], t);
+    aead.XChaCha20Poly1305.encrypt(k, n, slice(aad_ptr, aad_len), slice(pt_ptr, pt_len), sliceMut(out_ct, pt_len), t);
 }
 
 /// Returns 0 on success, -1 when authentication fails (nothing is written).
 pub export fn pyrope_xaead_decrypt(
     key: [*]const u8,
     nonce: [*]const u8,
-    aad_ptr: [*]const u8,
+    aad_ptr: ?[*]const u8,
     aad_len: usize,
-    ct_ptr: [*]const u8,
+    ct_ptr: ?[*]const u8,
     ct_len: usize,
     tag: [*]const u8,
-    out_pt: [*]u8,
+    out_pt: ?[*]u8,
 ) i32 {
     const k: *const [32]u8 = @ptrCast(key);
     const n: *const [24]u8 = @ptrCast(nonce);
     const t: *const [16]u8 = @ptrCast(tag);
-    aead.XChaCha20Poly1305.decrypt(k, n, aad_ptr[0..aad_len], ct_ptr[0..ct_len], t, out_pt[0..ct_len]) catch return -1;
+    aead.XChaCha20Poly1305.decrypt(k, n, slice(aad_ptr, aad_len), slice(ct_ptr, ct_len), t, sliceMut(out_pt, ct_len)) catch return -1;
     return 0;
 }
 
@@ -506,11 +544,65 @@ test "C-ABI exports round trip" {
     tag[3] ^= 1;
     try std.testing.expectEqual(@as(i32, -1), pyrope_xaead_decrypt(&key, &nonce, "ad", 2, &ct, ct.len, &tag, &pt));
 
+    // No additional data and an empty message: NULL pointers.
+    pyrope_aead_encrypt(&key, &nonce, null, 0, null, 0, null, &tag);
+    try std.testing.expectEqual(@as(i32, 0), pyrope_aead_decrypt(&key, &nonce, null, 0, null, 0, &tag, null));
+
     var p1: [32]u8 = undefined;
     var p2: [32]u8 = undefined;
     _ = pyrope_x25519_public_key(&key, &p1);
     pyrope_x25519(&key, &curve.Curve25519.BASE_POINT, &p2);
     try std.testing.expectEqualSlices(u8, &p1, &p2);
+}
+
+fn runForTest(args: []const []const u8, input: []const u8, out: *Writer, err: *Writer) !u8 {
+    var in: std.Io.Reader = .fixed(input);
+    return run(std.testing.io, args, &in, out, err);
+}
+
+test "command line: usage errors leave stdout empty, extra arguments are refused" {
+    var out_buf: [8192]u8 = undefined;
+    var err_buf: [8192]u8 = undefined;
+    const cases = [_][]const []const u8{
+        &.{"genky"},            &.{ "genkey", "x" },    &.{ "pubkey", "--hex" },
+        &.{ "genpsk", "1" },    &.{ "pq-genkey", "x" }, &.{ "pq-decap", "a", "b" },
+        &.{ "bench", "--jsn" }, &.{ "bench", "0" },     &.{ "selftest", "-x" },
+        &.{"pq-decap"},
+    };
+    for (cases) |args| {
+        var out: Writer = .fixed(&out_buf);
+        var err: Writer = .fixed(&err_buf);
+        try std.testing.expectEqual(2, try runForTest(args, "", &out, &err));
+        try std.testing.expectEqualStrings("", out.buffered());
+        try std.testing.expect(err.buffered().len > 0);
+    }
+}
+
+test "command line: key commands agree with each other and reject damaged input" {
+    var bufs: [5][4096]u8 = undefined;
+    var err_buf: [1024]u8 = undefined;
+    var err: Writer = .fixed(&err_buf);
+    var seed: Writer = .fixed(&bufs[0]);
+    try std.testing.expectEqual(0, try runForTest(&.{"pq-genkey"}, "", &seed, &err));
+    var pk: Writer = .fixed(&bufs[1]);
+    try std.testing.expectEqual(0, try runForTest(&.{"pq-pubkey"}, seed.buffered(), &pk, &err));
+    var encap: Writer = .fixed(&bufs[2]);
+    try std.testing.expectEqual(0, try runForTest(&.{"pq-encap"}, pk.buffered(), &encap, &err));
+    var lines = std.mem.splitScalar(u8, encap.buffered(), '\n');
+    const ciphertext = lines.next().?;
+    var psk: Writer = .fixed(&bufs[3]);
+    // Without the final newline, as `printf` or an editor may leave it.
+    const seed_text = std.mem.trimEnd(u8, seed.buffered(), "\n");
+    try std.testing.expectEqual(0, try runForTest(&.{ "pq-decap", ciphertext }, seed_text, &psk, &err));
+    try std.testing.expectEqualStrings(lines.next().?, std.mem.trimEnd(u8, psk.buffered(), "\n"));
+
+    var none: Writer = .fixed(&bufs[4]);
+    for ([_][]const u8{ "", "\n", "AAAA", seed_text }) |bad| {
+        err.end = 0;
+        try std.testing.expectEqual(1, try runForTest(&.{"pubkey"}, bad, &none, &err));
+        try std.testing.expectEqual(1, try runForTest(&.{"pq-encap"}, bad, &none, &err));
+        try std.testing.expectEqual(0, none.buffered().len);
+    }
 }
 
 test {

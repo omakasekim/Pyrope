@@ -9,7 +9,7 @@ RFC 8439 ChaCha20-Poly1305 AEAD, Curve25519 (X25519) ECDH 및 WireGuard 프로�
 ## 아키텍처
 
 - 상수 시간 암호화 (Constant-Time Cryptography): 분기 없는 쿼터 라운드(quarter-round) 변환 및 조건부 필드 스왑(`cswap`)을 통해 캐시 타이밍 부채널 공격을 원천 차단합니다.
-- 래핑 산술 연산: 엄격한 래핑 산술 연산자(`+%`, `-%`, `*%`)를 사용하여 정의되지 않은 동작이나 컴파일러 패닉 없이 표준 모듈러 연산을 수행합니다.
+- 명시적 산술: 모듈러 연산은 래핑 연산자(`+%`, `-%`, `*%`)를 사용하고, 필드 림은 일반 덧셈과 곱셈이 넘치지 않는 크기로 나누었습니다.
 - RFC 표준 테스트 벡터 완벽 준수: RFC 8439(ChaCha20, Poly1305, AEAD) 및 RFC 7748(X25519) 공식 테스트 벡터와 비트 단위로 일치함을 검증했습니다.
 - WireGuard 프로토콜 프레이밍: 64비트 논스 카운터와 16바이트 인증 태그를 포함한 WireGuard 타입 4 데이터 전송 패킷을 직접 직렬화 및 파싱합니다.
 - 제로 할당 (Zero Allocations): 스택 할당 버퍼와 호출자가 제공한 메모리 상에서만 작동하므로 베어메탈 커널 및 고성능 유저스페이스 라우터에 이상적입니다.
@@ -48,13 +48,15 @@ zig build -Doptimize=ReleaseFast
 - WireGuard Noise_IKpsk2 개시자(initiator)와 응답자(responder) 핸드셰이크를 완전하게 구현했습니다. MAC1/MAC2 쿠키 처리, TAI64N 재전송 방지, 사전 공유 키를 지원합니다.
 - RFC 6479 슬라이딩 윈도 재전송 필터, 패딩을 포함한 전송 세션, 주입 가능한 시계로 구동되는 재키잉(rekey)/킵얼라이브 타이머를 추가했습니다.
 - CLI 명령 `genkey`, `pubkey`, `selftest [--json]`, `bench [MB] [--json]`을 추가했습니다. `keygen`은 이제 고정 키 대신 보안 난수를 사용합니다.
-- 핸드셰이크 기대값 벡터는 독립적인 Python 참조 구현(`tools/wireguard_kat.py`)으로 생성했으며, CI에서 재현성을 검사합니다. 테스트는 46개입니다.
+- 핸드셰이크 기대값 벡터는 독립적인 Python 참조 구현(`tools/wireguard_kat.py`)으로 생성했으며, CI에서 재현성을 검사합니다. 0.2.0 기준 테스트는 46개였고 현재는 57개입니다.
 
 ```bash
 pyrope genkey | pyrope pubkey
 pyrope selftest
 pyrope bench 16 --json
 ```
+
+종료 상태는 성공 0, 잘못된 입력이나 출력 실패 1, 잘못된 명령줄 2이며 메시지는 표준 오류로 나갑니다.
 
 ## 라이선스
 

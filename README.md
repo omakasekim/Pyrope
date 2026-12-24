@@ -7,7 +7,7 @@ A standalone, zero-dependency cryptographic tunneling engine implementing RFC 84
 ## Architecture
 
 - Constant-Time Cryptography: Branchless quarter-round transformations and conditional field swaps (`cswap`) eliminate cache-timing side channels.
-- Wrapping Arithmetic: Strict wrapping arithmetic operators (`+%`, `-%`, `*%`) guarantee standard modular operations without undefined behavior or compiler panics.
+- Explicit Arithmetic: Modular operations use the wrapping operators (`+%`, `-%`, `*%`); the field limbs are sized so that their ordinary additions and multiplications cannot overflow.
 - Full RFC Test Vector Coverage: Validated bit-for-bit against official test vectors in RFC 8439 (ChaCha20, Poly1305, AEAD), RFC 7748 (X25519), RFC 7693 (BLAKE2s) and draft-irtf-cfrg-xchacha (HChaCha20, XChaCha20-Poly1305).
 - WireGuard Handshake: Noise_IKpsk2 initiator and responder with MAC1/MAC2 cookie handling, RFC 6479 replay window and timer state machine.
 - WireGuard Protocol Framing: Direct serialization and parsing of WireGuard Type 4 data transport packets with 64-bit nonce counters and 16-byte authentication tags.
@@ -28,7 +28,8 @@ A standalone, zero-dependency cryptographic tunneling engine implementing RFC 84
 ## CLI Usage
 
 ```bash
-# WireGuard-style base64 keys
+# WireGuard-style base64 keys (umask keeps the file readable for you only)
+umask 077
 pyrope genkey > private.key
 pyrope pubkey < private.key
 
@@ -43,6 +44,8 @@ pyrope selftest --json
 pyrope bench 64
 pyrope bench 16 --json
 ```
+
+Exit status: 0 on success, 1 when the input is invalid, a self-test step fails or the output cannot be written, 2 for a wrong command line. Messages go to standard error, so a failed command leaves no text in a redirected key file.
 
 ## Post-Quantum Pre-Shared Keys
 
@@ -75,7 +78,7 @@ void pyrope_xaead_encrypt(const uint8_t* key, const uint8_t* nonce24, const uint
 int32_t pyrope_xaead_decrypt(const uint8_t* key, const uint8_t* nonce24, const uint8_t* aad, size_t aad_len, const uint8_t* ct, size_t ct_len, const uint8_t* tag, uint8_t* out_pt);
 ```
 
-The decrypt functions return 0 on success and -1 when authentication fails, in which case no plaintext is written.
+The decrypt functions return 0 on success and -1 when authentication fails, in which case no plaintext is written. Data pointers may be NULL when their length is 0.
 
 ## 0.3.0: Post-Quantum PSKs and Faster ChaCha20
 
@@ -118,7 +121,7 @@ Note that `keygen` printed a fixed private key in 0.1.0. It now uses the operati
 ## Building and Testing
 
 ```bash
-# Run test suite (50 tests)
+# Run test suite (57 tests)
 zig build test
 
 # Regenerate and compare the handshake known-answer transcript

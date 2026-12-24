@@ -151,7 +151,8 @@ pub const Session = struct {
 
         // Build the padded plaintext in place in the payload area of `out`.
         const body = out[wireguard.TRANSPORT_HEADER_SIZE..][0..plen];
-        std.mem.copyForwards(u8, body[0..payload.len], payload);
+        // `payload` may overlap `out`, for example at its start.
+        @memmove(body[0..payload.len], payload);
         @memset(body[payload.len..], 0);
         const n = wireguard.WireGuardTunnel.encapsulateData(&self.keys.send_key, self.keys.remote_index, self.send_counter, body, out) catch
             return error.BufferTooSmall;
@@ -281,14 +282,16 @@ pub const Timers = struct {
         const now = self.clock.now();
         var a = Actions{};
 
-        if (self.handshake_retransmit_due_ns) |due| {
-            if (now - self.handshake_started_ns.? >= REKEY_ATTEMPT_TIME_NS) {
+        if (self.handshake_started_ns) |started| {
+            if (now - started >= REKEY_ATTEMPT_TIME_NS) {
                 a.handshake_failed = true;
                 self.handshake_started_ns = null;
                 self.handshake_retransmit_due_ns = null;
-            } else if (now >= due) {
-                a.retransmit_handshake = true;
-                self.handshake_retransmit_due_ns = null; // re-armed by onHandshakeInitiated
+            } else if (self.handshake_retransmit_due_ns) |due| {
+                if (now >= due) {
+                    a.retransmit_handshake = true;
+                    self.handshake_retransmit_due_ns = null; // re-armed by onHandshakeInitiated
+                }
             }
         }
 
@@ -543,4 +546,53 @@ test "end to end: handshake, sessions and timers on a manual clock" {
     mc.advance(REJECT_AFTER_TIME_NS - REKEY_AFTER_TIME_NS);
     try testing.expectError(error.SessionExpired, sa.encrypt("late", &pkt, clock.now()));
     try testing.expectError(error.SessionExpired, sb.decrypt(pkt[0..n], &out, clock.now()));
+}
+
+test "a payload that overlaps the output buffer is encrypted correctly" {
+    var ini = Session.init(testKeys(true), 0);
+    var rsp = Session.init(testKeys(false), 0);
+    var text: [600]u8 = undefined;
+    for (&text, 0..) |*b, i| b.* = @truncate(i *% 7);
+    for ([_]usize{ 0, 3, 16, 40 }) |at| {
+        var buf: [700]u8 = undefined;
+        var out: [700]u8 = undefined;
+        @memcpy(buf[at..][0..text.len], &text);
+        const n = try ini.encrypt(buf[at..][0..text.len], &buf, 1);
+        _ = try rsp.decrypt(buf[0..n], &out, 1);
+        try testing.expectEqualSlices(u8, &text, out[0..text.len]);
+        // Decrypting into the packet itself works too.
+        const m = try ini.encrypt(&text, &buf, 1);
+        _ = try rsp.decrypt(buf[0..m], &buf, 1);
+        try testing.expectEqualSlices(u8, &text, buf[0..text.len]);
+    }
+}
+
+test "timers: a retransmission the caller could not send does not block handshakes forever" {
+    var mc = ManualClock{};
+    var t = Timers.init(mc.clock());
+    t.onHandshakeInitiated(0);
+    mc.advance(REKEY_TIMEOUT_NS);
+    try testing.expect(t.poll().retransmit_handshake); // sending it fails
+    mc.advance(REKEY_ATTEMPT_TIME_NS);
+    try testing.expect(t.poll().handshake_failed);
+    t.onDataSent();
+    mc.advance(KEEPALIVE_TIMEOUT_NS + REKEY_TIMEOUT_NS);
+    try testing.expect(t.poll().initiate_handshake);
+}
+
+test "fuzz: arbitrary packets and IP headers" {
+    var prng = std.Random.DefaultPrng.init(0x7e57);
+    const rnd = prng.random();
+    var rsp = Session.init(testKeys(false), 0);
+    var buf: [120]u8 = undefined;
+    var out: [120]u8 = undefined;
+    for (0..20_000) |i| {
+        const packet = buf[0..rnd.uintAtMost(usize, buf.len)];
+        rnd.bytes(packet);
+        if (packet.len >= 8 and i % 2 == 0) packet[0..8].* = .{ 4, 0, 0, 0, 2, 0, 0, 0 };
+        if (rsp.decrypt(packet, out[0..rnd.uintAtMost(usize, out.len)], 1)) |_| return error.TestUnexpectedResult else |_| {}
+        if (ipPacketLength(packet)) |n| try testing.expect(n <= packet.len) else |_| {}
+    }
+    try testing.expectEqual(0, rsp.filter.last);
+    try testing.expect(!rsp.confirmed);
 }

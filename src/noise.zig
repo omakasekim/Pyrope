@@ -494,8 +494,9 @@ pub fn consumeCookieReply(peers: []Peer, msg: []const u8, now_ns: u64) Error!*Pe
     const receiver = std.mem.readInt(u32, msg[4..8], .little);
     var peer: ?*Peer = null;
     for (peers) |*p| {
-        const waiting = p.state == .initiation_created or p.state == .response_created;
-        if (waiting and p.last_mac1_valid and p.local_index == receiver) peer = p;
+        // The state does not matter: a responder derives its keys, and leaves
+        // the handshake, before a reply to its response can arrive.
+        if (p.last_mac1_valid and p.local_index == receiver) peer = p;
     }
     const p = peer orelse return error.UnknownPeer;
 
@@ -734,6 +735,57 @@ test "randomized handshakes between many peers derive matching keys" {
         try testing.expectEqualSlices(u8, &ka.recv_key, &kb.send_key);
         try testing.expect(!std.mem.eql(u8, &ka.send_key, &ka.recv_key));
     }
+}
+
+test "a cookie reply to the response is stored although the responder already derived its keys" {
+    const i_id = LocalIdentity.init(&hex(kat.initiator_private_hex));
+    const r_id = LocalIdentity.init(&hex(kat.responder_private_hex));
+    var i_peers = [_]Peer{Peer.init(&i_id, &r_id.public_key, null)};
+    var r_peers = [_]Peer{Peer.init(&r_id, &i_id.public_key, null)};
+    const m1 = try createInitiation(&i_id, &i_peers[0], &hex(kat.initiator_ephemeral_hex), &tai64n(5, 0), 1, T0);
+    const rp = try consumeInitiation(&r_id, &r_peers, &m1, T0);
+    const m2 = try createResponse(&r_id, rp, &hex(kat.responder_ephemeral_hex), 2, T0);
+    _ = try deriveKeys(rp);
+    // The initiator is under load and answers the response with a cookie.
+    const checker = CookieChecker.init(&i_id, &@as([32]u8, @splat(3)), T0);
+    const reply = try checker.createReply(&m2, "source", &@as([24]u8, @splat(4)));
+    _ = try consumeCookieReply(&r_peers, &reply, T0);
+    const m3 = try createInitiation(&r_id, &r_peers[0], &hex(kat.responder_ephemeral_hex), &tai64n(6, 0), 3, T0);
+    try testing.expect(checker.checkMac2(&m3, "source"));
+}
+
+test "fuzz: hostile handshake messages with valid MACs never change a peer" {
+    var prng = std.Random.DefaultPrng.init(0xf022);
+    const rnd = prng.random();
+    const i_id = LocalIdentity.init(&hex(kat.initiator_private_hex));
+    const r_id = LocalIdentity.init(&hex(kat.responder_private_hex));
+    var i_peers = [_]Peer{Peer.init(&i_id, &r_id.public_key, null)};
+    var r_peers = [_]Peer{Peer.init(&r_id, &i_id.public_key, null)};
+    const m1 = try createInitiation(&i_id, &i_peers[0], &hex(kat.initiator_ephemeral_hex), &tai64n(5, 0), 1, T0);
+    const before_i = std.mem.toBytes(i_peers[0].hash) ++ i_peers[0].chaining_key;
+    const before_r = std.mem.toBytes(r_peers[0].hash) ++ r_peers[0].latest_timestamp;
+    var buf: [200]u8 = undefined;
+    for (0..3000) |i| {
+        const len = if (i % 4 == 0) rnd.uintLessThan(usize, buf.len + 1) else ([_]usize{ INITIATION_SIZE, RESPONSE_SIZE, COOKIE_REPLY_SIZE })[i % 3];
+        rnd.bytes(buf[0..len]);
+        if (i % 5 == 0 and len == INITIATION_SIZE) {
+            @memcpy(buf[0..len], &m1);
+            buf[4 + rnd.uintLessThan(usize, 112)] ^= @as(u8, 1) << rnd.int(u3);
+        }
+        if (len >= 12) {
+            buf[0..4].* = .{ @intCast(1 + i % 3), 0, 0, 0 };
+            std.mem.writeInt(u32, buf[if (i % 3 == 2) 4 else 8..][0..4], 1, .little);
+        }
+        if (len > 32) {
+            const to = if (buf[0] == 1) &r_id else &i_id;
+            @memcpy(buf[len - 32 ..][0..16], &blake.mac(&to.mac1_key, buf[0 .. len - 32]));
+        }
+        if (consumeInitiation(&r_id, &r_peers, buf[0..len], T0)) |_| return error.TestUnexpectedResult else |_| {}
+        if (consumeResponse(&i_id, &i_peers, buf[0..len], T0)) |_| return error.TestUnexpectedResult else |_| {}
+        if (consumeCookieReply(&i_peers, buf[0..len], T0)) |_| return error.TestUnexpectedResult else |_| {}
+    }
+    try testing.expectEqualSlices(u8, &before_i, &(std.mem.toBytes(i_peers[0].hash) ++ i_peers[0].chaining_key));
+    try testing.expectEqualSlices(u8, &before_r, &(std.mem.toBytes(r_peers[0].hash) ++ r_peers[0].latest_timestamp));
 }
 
 test "handshake timestamp and source encoding" {

@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- `genkey`, `genpsk` and the other commands exited with status 0 when their output could not be written (full disk, closed pipe), leaving an empty key file unnoticed. They now report it and exit with status 1.
+- `Session.encrypt` sent a corrupted payload when the payload overlapped the start of the output buffer.
+- `Timers`: when a due retransmission was not sent, the 90 second limit was never checked again and no new handshake could start for that peer.
+- `consumeCookieReply` refused the cookie an initiator under load sends in answer to a response, because the responder had already derived its keys.
+- The usage text of an unknown command went to standard output, and so into a redirected key file. Extra arguments were ignored; they are now refused.
+- The C functions accept NULL data pointers with length 0.
+- The command line tool builds for Windows, and all modules for 32-bit targets.
+
+### Security
+- The standard input and output buffers, which hold keys, are wiped before the tool exits.
+
+### Added
+- Fuzz tests for handshake messages, transport packets and IP headers, and tests of the command line (50 -> 57 tests).
+
 ## [0.3.0] - 2026-12-22
 
 ### Performance
