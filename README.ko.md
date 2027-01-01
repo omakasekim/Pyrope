@@ -48,7 +48,7 @@ zig build -Doptimize=ReleaseFast
 - WireGuard Noise_IKpsk2 개시자(initiator)와 응답자(responder) 핸드셰이크를 완전하게 구현했습니다. MAC1/MAC2 쿠키 처리, TAI64N 재전송 방지, 사전 공유 키를 지원합니다.
 - RFC 6479 슬라이딩 윈도 재전송 필터, 패딩을 포함한 전송 세션, 주입 가능한 시계로 구동되는 재키잉(rekey)/킵얼라이브 타이머를 추가했습니다.
 - CLI 명령 `genkey`, `pubkey`, `selftest [--json]`, `bench [MB] [--json]`을 추가했습니다. `keygen`은 이제 고정 키 대신 보안 난수를 사용합니다.
-- 핸드셰이크 기대값 벡터는 독립적인 Python 참조 구현(`tools/wireguard_kat.py`)으로 생성했으며, CI에서 재현성을 검사합니다. 0.2.0 기준 테스트는 46개였고 현재는 57개입니다.
+- 핸드셰이크 기대값 벡터는 독립적인 Python 참조 구현(`tools/wireguard_kat.py`)으로 생성했으며, CI에서 재현성을 검사합니다. 0.2.0 기준 테스트는 46개였고 현재는 58개입니다.
 
 ```bash
 pyrope genkey | pyrope pubkey

@@ -55,7 +55,9 @@ pub const IoClock = struct {
 
     fn nowImpl(ctx: *anyopaque) u64 {
         const self: *IoClock = @ptrCast(@alignCast(ctx));
-        const ts = std.Io.Clock.Timestamp.now(self.io, .awake);
+        // Keys must also age while the system sleeps, as in the kernel's
+        // WireGuard: the peer, still awake, drops them after 180 s.
+        const ts = std.Io.Clock.Timestamp.now(self.io, .boot);
         return @intCast(@max(ts.raw.nanoseconds, 0));
     }
 };
@@ -504,6 +506,24 @@ test "timers: persistent keepalive" {
     t.onKeepaliveSent();
     mc.advance(24 * NS_PER_SEC);
     try testing.expect(!t.poll().send_keepalive);
+}
+
+test "the real clock counts the time the system is suspended" {
+    // A system that was awake for 100 s and then asleep for an hour.
+    const Suspended = struct {
+        fn now(_: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            const awake: i96 = 100 * NS_PER_SEC;
+            return .{ .nanoseconds = if (clock == .awake) awake else awake + 3600 * NS_PER_SEC };
+        }
+    };
+    var vtable = testing.io.vtable.*;
+    vtable.now = Suspended.now;
+    var ic = IoClock{ .io = .{ .userdata = testing.io.userdata, .vtable = &vtable } };
+    var s = Session.init(testKeys(true), 100 * NS_PER_SEC);
+    try testing.expect(s.expired(ic.clock().now()));
+    var t = Timers.init(ic.clock());
+    t.session_created_ns = 100 * NS_PER_SEC;
+    try testing.expect(t.poll().zero_keys);
 }
 
 test "end to end: handshake, sessions and timers on a manual clock" {

@@ -121,7 +121,7 @@ Note that `keygen` printed a fixed private key in 0.1.0. It now uses the operati
 ## Building and Testing
 
 ```bash
-# Run test suite (57 tests)
+# Run test suite (58 tests)
 zig build test
 
 # Regenerate and compare the handshake known-answer transcript
