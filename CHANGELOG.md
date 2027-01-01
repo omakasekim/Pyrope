@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.3.2] - 2027-01-02
 
 ### Security
 - `IoClock` did not count the time a system was suspended. After a sleep, sessions past their 180 seconds were still used to encrypt and decrypt, and keys past 540 seconds were not zeroed. It now reads the clock that includes suspended time.
